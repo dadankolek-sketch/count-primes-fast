@@ -12,13 +12,9 @@ odd, so a segment of ``W`` numbers costs ``W/2`` bytes.
 
 import os
 import sys
-import zlib
-from array import array
 from bisect import bisect_left, bisect_right
 from itertools import compress
 from math import isqrt, log
-
-_TABLE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "primes.bin")
 
 __all__ = ["main", "solve", "count_primes"]
 
@@ -71,19 +67,15 @@ def _is_prime(n):
 # --------------------------------------------------------------------------- #
 
 def _base_primes(limit):
-    """The odd primes 3..limit.
-
-    They are shipped compressed beside this file: rebuilding them with a sieve
-    costs about 120 ms on the development box, and decoding the table costs 5 ms,
-    which is the difference between a third of a time cap and a tenth of it.
-    """
+    """The odd primes 3..limit, by a sieve of Eratosthenes."""
     if limit < 3:
-        return array("I")
-    with open(_TABLE, "rb") as f:
-        raw = zlib.decompress(f.read())
-    allp = array("I")
-    allp.frombytes(raw)
-    return allp[:bisect_right(allp, limit)]
+        return []
+    s = bytearray(b"\x01") * (limit + 1)
+    s[0] = s[1] = 0
+    for i in range(2, isqrt(limit) + 1):
+        if s[i]:
+            s[i * i::i] = b"\x00" * ((limit - i * i) // i + 1)
+    return list(compress(range(3, limit + 1, 2), s[3::2]))
 
 
 # --------------------------------------------------------------------------- #
