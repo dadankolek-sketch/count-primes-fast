@@ -8,6 +8,14 @@ read back out of the segment that covers it.
 
 Index convention inside a segment: ``i`` stands for ``lo + 2*i`` with ``lo``
 odd, so a segment of ``W`` numbers costs ``W/2`` bytes.
+
+Three strategies, chosen per segment by a cost model:
+
+* full sieve   -- every base prime up to sqrt(hi); the count is a slice count.
+* partial sieve -- base primes up to B only, then Miller-Rabin on the survivors.
+  Worth it when the segment is too narrow to amortise the whole prime list.
+* no sieve     -- a handful of numbers: Miller-Rabin each one directly, which
+  also means the base prime list is never built at all.
 """
 
 import os
@@ -26,9 +34,9 @@ _SMALL_PRIMES = frozenset((3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47))
 # Cost model, in microseconds, measured on the development box.  It only picks a
 # strategy; a wrong pick costs time, never correctness.
 _C_PRIME = 0.30      # one slice assignment in the sieving loop
-_C_BYTE = 0.002      # one byte written by it
-_C_MR = 180.0        # one candidate confirmed prime (six bases, measured)
-_C_COMPOSITE = 26.0  # one candidate rejected by the base-2 test, measured
+_C_BYTE = 0.004      # one byte written by it
+_C_MR = 44.0         # one candidate that survives and is confirmed prime
+_C_COMPOSITE = 11.0  # one candidate rejected by the base-2 test
 _MERTENS = 0.5615    # e^-gamma: a sieve up to B leaves W*0.5615/ln(B) survivors
 
 # No segment is ever wider than this, so a pathological range cannot exhaust
@@ -62,20 +70,30 @@ def _is_prime(n):
     return True
 
 
+def _pi_est(x):
+    """Rough number of primes <= x; only ever used to weigh two strategies."""
+    if x < 4:
+        return 1 if x >= 2 else 0
+    return int(x / (log(x) - 1.1)) or 1
+
+
 # --------------------------------------------------------------------------- #
 # base primes
 # --------------------------------------------------------------------------- #
 
 def _base_primes(limit):
-    """The odd primes 3..limit, by a sieve of Eratosthenes."""
+    """The odd primes 3..limit, by an odd-only sieve of Eratosthenes."""
     if limit < 3:
         return []
-    s = bytearray(b"\x01") * (limit + 1)
-    s[0] = s[1] = 0
-    for i in range(2, isqrt(limit) + 1):
+    H = limit >> 1                      # index i stands for 2*i + 1
+    s = bytearray(b"\x01") * (H + 1)
+    s[0] = 0                            # 1 is not prime
+    for i in range(1, (isqrt(limit) >> 1) + 1):
         if s[i]:
-            s[i * i::i] = b"\x00" * ((limit - i * i) // i + 1)
-    return list(compress(range(3, limit + 1, 2), s[3::2]))
+            p = (i << 1) + 1
+            st = (p * p) >> 1
+            s[st::p] = b"\x00" * ((H - st) // p + 1)
+    return list(compress(range(3, limit + 1, 2), s[1:]))
 
 
 # --------------------------------------------------------------------------- #
@@ -122,9 +140,6 @@ def _sieve_odd(lo, hi, primes, k):
             j += p
         if j < L2:
             seg[j >> 1] = 0
-    # The sweep starts at the first multiple of p at or above lo, which for a
-    # segment that reaches down into the base primes is p itself.  A prime is
-    # never crossed out by any other prime, so putting those back is enough.
     # A prime is crossed out only by its own sweep, which starts at the first
     # multiple of p at or above lo -- that is p itself when the segment reaches
     # down into the base primes.  Put every base prime in the segment back,
@@ -135,25 +150,24 @@ def _sieve_odd(lo, hi, primes, k):
     return seg
 
 
-def _plan(lo, hi, primes):
-    """Pick the sieving bound: (cost, B).  B = None means sieve to sqrt(hi)."""
+def _plan(lo, hi):
+    """(cost, B) for sieving [lo, hi].  B = None: full sieve, 0: no sieve at all."""
     W = hi - lo + 1
-    nb = bisect_right(primes, isqrt(hi))
+    nb = _pi_est(isqrt(hi))
     if nb == 0:
         return (W * _C_MR, 0)
     best = (nb * _C_PRIME + W * 1.19 * _C_BYTE, None)
     if nb > 64:
         lhi = log(hi) if hi > 3 else 1.1
         for B in (300, 1000, 3000, 10000, 30000):
-            if B >= primes[nb - 1]:
+            if B >= isqrt(hi):
                 break
-            k = bisect_right(primes, B, 0, nb)
             lb = log(B)
             surv = W * _MERTENS / lb
             frac = lb / (_MERTENS * lhi)     # share of survivors that are prime
             if frac > 1.0:
                 frac = 1.0
-            cost = (k * _C_PRIME + W * _C_BYTE
+            cost = (_pi_est(B) * _C_PRIME + W * _C_BYTE
                     + surv * (frac * _C_MR + (1.0 - frac) * _C_COMPOSITE))
             if cost < best[0]:
                 best = (cost, B)
@@ -164,20 +178,34 @@ def _plan(lo, hi, primes):
     return best
 
 
-def _run_segment(lo, hi, primes, items, out):
+def _run_segment(lo, hi, primes, B, items, out):
     """Sieve one segment and add its contribution to every range it covers."""
-    _cost, B = _plan(lo, hi, primes)
     if lo < 1:
         lo = 1
     if not lo & 1:
         lo += 1
     if lo > hi:
         return
-    nb = bisect_right(primes, isqrt(hi))
-    k = nb if B is None else bisect_right(primes, B, 0, nb)
-    seg = _sieve_odd(lo, hi, primes, k)
     hits = [it for it in items if it[0] <= hi and it[1] >= lo]
-    if k == nb:
+    if not hits:
+        return
+    if B == 0:
+        for a, b, idx in hits:
+            n = a if a & 1 else a + 1
+            if n < lo:
+                n = lo
+            if b > hi:
+                b = hi
+            while n <= b:
+                if _is_prime(n):
+                    out[idx] += 1
+                n += 2
+        return
+    nb = bisect_right(primes, isqrt(hi))
+    full = B is None or B >= isqrt(hi)
+    k = nb if full else bisect_right(primes, B, 0, nb)
+    seg = _sieve_odd(lo, hi, primes, k)
+    if full:
         for a, b, idx in hits:
             if a < lo:
                 a = lo
@@ -186,7 +214,7 @@ def _run_segment(lo, hi, primes, items, out):
             i0 = (a - lo + 1) >> 1
             i1 = (b - lo) >> 1
             if i1 >= i0:
-                out[idx] += seg[i0:i1 + 1].count(1)
+                out[idx] += seg.count(1, i0, i1 + 1)
     else:
         found = []
         find = seg.find
@@ -210,11 +238,7 @@ def _run_segment(lo, hi, primes, items, out):
 # the batch
 # --------------------------------------------------------------------------- #
 
-def _cost(lo, hi, primes):
-    return _plan(lo, hi, primes)[0]
-
-
-def _segments(items, primes):
+def _segments(items):
     """Merge overlapping/touching ranges, coalesce the worth-joining, then chunk."""
     merged = []
     for a, b, _idx in sorted(items):
@@ -226,7 +250,7 @@ def _segments(items, primes):
     out = [tuple(merged[0])]
     for a, b in merged[1:]:
         pa, pb = out[-1]
-        if _cost(pa, b, primes) <= _cost(pa, pb, primes) + _cost(a, b, primes):
+        if _plan(pa, b)[0] <= _plan(pa, pb)[0] + _plan(a, b)[0]:
             out[-1] = (pa, b)
         else:
             out.append((a, b))
@@ -245,10 +269,15 @@ def solve(ranges):
     if not ranges:
         return out
     items = [(a, b, i) for i, (a, b) in enumerate(ranges)]
-    maxb = max(b for _a, b in ranges)
-    primes = _base_primes(isqrt(maxb)) if maxb >= 9 else []
-    for lo, hi in _segments(items, primes):
-        _run_segment(lo, hi, primes, items, out)
+    plans = [(lo, hi) + _plan(lo, hi) for lo, hi in _segments(items)]
+    need = 0
+    for lo, hi, _cost, B in plans:
+        b = isqrt(hi) if B is None else B
+        if b > need:
+            need = b
+    primes = _base_primes(need) if need >= 3 else []
+    for lo, hi, _cost, B in plans:
+        _run_segment(lo, hi, primes, B, items, out)
     for i, (a, b) in enumerate(ranges):
         if a <= 2 <= b:
             out[i] += 1                     # 2 is the one prime no segment holds
